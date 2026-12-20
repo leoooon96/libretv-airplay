@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: libretv-airplay
+    runtime: node
+    region: oregon
+    plan: free
+    autoDeployTrigger: "off"
+    buildCommand: bash build.sh
+    startCommand: cd app && node node_modules/next/dist/bin/next start -H 0.0.0.0 -p "$PORT"
+    healthCheckPath: /api/status
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NEXT_TELEMETRY_DISABLED
+        value: "1"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: PASSWORD
+        sync: false

@@ -1,0 +1,319 @@
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "libretv",
+-  "version": "2.24.3",
++  "version": "2.24.3-airplay.1",
+   "private": true,
+   "description": "免费在线视频搜索与观看平台（Next.js 重构版）",
+   "license": "AGPL-3.0-or-later",
+--- a/src/components/player-shell.tsx
++++ b/src/components/player-shell.tsx
+@@ -2,6 +2,7 @@
+ 
+ import { useEffect, useRef, useState } from 'react';
+ import Artplayer from 'artplayer';
++import { prepareAirPlay } from '@/lib/airplay';
+ import Hls, { type HlsConfig } from 'hls.js';
+ 
+ import { PlaybackRecovery, describeHlsError } from '@/lib/playback-recovery';
+@@ -57,6 +58,8 @@
+ }
+ 
+ interface PlayerShellProps {
++  nativeAirPlay?: boolean;
++  showAirPlayIcon?: boolean;
+   url: string;
+   title: string;
+   adFilter: boolean;
+@@ -112,6 +115,8 @@
+ }
+ 
+ export function PlayerShell({
++  nativeAirPlay = false,
++  showAirPlayIcon = true,
+   url,
+   title,
+   adFilter,
+@@ -239,7 +244,7 @@
+   // 当前集预取（episodeKey 缺省 = 关闭，见 ensure 内部 settings.enabled 判断）
+   const ensurePrefetch = (mediaUrl: string, currentTime: number, horizonSeconds?: number) => {
+     const p = propsRef.current;
+-    if (!p.episodeKey) return;
++    if (nativeAirPlay || !p.episodeKey) return;
+     getVideoPrefetcher().ensure({
+       m3u8Url: mediaUrl,
+       currentTime,
+@@ -366,8 +371,9 @@
+     restoreCleanupRef.current?.();
+     restoreCleanupRef.current = null;
+     let restoreInFlight = false;
++    let cancelled = false;
+     const restoreAndStart = async () => {
+-      if (restoredRef.current || restoreInFlight) return;
++      if (cancelled || restoredRef.current || restoreInFlight) return;
+ 
+       // MANIFEST_PARSED 早于 loadedmetadata 的 HLS 源很常见；没有有效时长时
+       // 先不消费 restoredRef，等 loadedmetadata/durationchange 后再重试。
+@@ -379,6 +385,7 @@
+         // 同集重建（广告过滤开关）时用当前播放头，不用 DB/URL 里的旧位置
+         const override = restoreOverrideRef.current;
+         const saved = override ?? (await propsRef.current.getRestorePosition?.()) ?? 0;
++        if (cancelled) return;
+         if (override !== null) restoreOverrideRef.current = null;
+         const currentDuration = artRef.current?.duration || video.duration || duration;
+         let prefetchAnchor = video.currentTime;
+@@ -403,6 +410,7 @@
+     const onRestoreEvent = () => { void restoreAndStart(); };
+     restoreEvents.forEach((event) => video.addEventListener(event, onRestoreEvent));
+     restoreCleanupRef.current = () => {
++      cancelled = true;
+       restoreEvents.forEach((event) => video.removeEventListener(event, onRestoreEvent));
+     };
+     return () => { void restoreAndStart(); };
+@@ -422,8 +430,9 @@
+     currentMediaUrlRef.current = mediaUrl;
+     const triggerRestore = attachRestoreListeners(video, mediaUrl);
+ 
+-    if (isNativeMediaUrl(mediaUrl)) {
+-      video.src = mediaUrl;
++    if (nativeAirPlay || isNativeMediaUrl(mediaUrl)) {
++      if (nativeAirPlay) prepareAirPlay(video, mediaUrl);
++      else video.src = mediaUrl;
+       video.load();
+       video.play().catch(() => {});
+       return;
+@@ -522,6 +531,7 @@
+     endedRef.current = false;
+     updateSkipPrompt(null);
+     setUndoSkip(null);
++    recoveryRef.current?.dispose();
+     recoveryRef.current = new PlaybackRecovery();
+     // 换集时清掉上一集的预取窗口，避免带宽被旧集占用
+     getVideoPrefetcher().stop();
+@@ -578,11 +588,11 @@
+       mutex: true,
+       backdrop: true,
+       playsInline: true,
+-      airplay: true,
++      airplay: showAirPlayIcon,
+       hotkey: false,
+       theme: '#2563eb',
+       lang: navigator.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en',
+-      moreVideoAttr: { crossOrigin: 'anonymous', playsInline: true },
++      moreVideoAttr: nativeAirPlay ? { playsInline: true } : { crossOrigin: 'anonymous', playsInline: true },
+       // 上/下集放在播放键右侧：换集是看剧最高频的动作，不该让用户滚回页面下方找按钮
+       controls: [
+         {
+@@ -1085,6 +1095,7 @@
+   // —— 广告过滤开关变化：重建 HLS loader（无需重建整个播放器） ——
+   const firstAdFilterRef = useRef(true);
+   useEffect(() => {
++    if (nativeAirPlay) return;
+     if (firstAdFilterRef.current) { firstAdFilterRef.current = false; return; }
+     if (artRef.current) {
+       // 先把当前播放头落库（5s 节流可能还没写），再用它覆盖 DB/URL 里的旧位置；
+--- a/src/app/watch/page.tsx
++++ b/src/app/watch/page.tsx
+@@ -5,6 +5,7 @@
+ import { useRouter, useSearchParams } from 'next/navigation';
+ import Link from 'next/link';
+ import { useQuery } from '@tanstack/react-query';
++import { supportsAirPlay, pickReceiver, type AppleVideo } from '@/lib/airplay';
+ import { api } from '@/lib/client-api';
+ // 播放器（artplayer + hls.js）按需加载：拆出独立 chunk，不占首屏 First Load JS
+ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) => m.PlayerShell), {
+@@ -130,6 +131,18 @@
+     return directUrl;
+   }, [episodes, indexParam, directUrl]);
+ 
++  // Safari 默认原生播放。只为失败的这一集回退，用户主动选择的普通模式则保持到离开播放页。
++  const [capable, setCapable] = useState<boolean | null>(null);
++  const [preferNormal, setPreferNormal] = useState(false);
++  const [failedUrl, setFailedUrl] = useState('');
++  const resume = useRef<{ url: string; time: number } | null>(null);
++  useEffect(() => { setCapable(supportsAirPlay(document.createElement('video'))); }, []);
++  const native = !!capable && !preferNormal && failedUrl !== currentUrl;
++  const playerVideo = () => playerFrameRef.current?.querySelector<AppleVideo>('video');
++  const rememberTime = () => {
++    const time = playerVideo()?.currentTime;
++    if (time && Number.isFinite(time)) resume.current = { url: currentUrl, time };
++  };
+   const currentIndex = useMemo(() => {
+     if (episodes.length > 0) return Math.min(Math.max(indexParam, 0), episodes.length - 1);
+     return indexParam;
+@@ -163,12 +176,15 @@
+ 
+   // 进度恢复优先级：URL position 参数 > IndexedDB 记录
+   const getRestorePosition = useCallback(async () => {
++    const last = resume.current;
++    resume.current = null;
++    if (last?.url === currentUrl) return last.time;
+     const urlPos = parseInt(searchParams.get('position') || '0', 10) || 0;
+     if (urlPos > 0) return urlPos;
+     if (!vodId) return 0;
+     const entry = await db.progress.get(progressKeyOf(sourceKey, vodId, currentIndex));
+     return entry?.position ?? 0;
+-  }, [searchParams, sourceKey, vodId, currentIndex]);
++  }, [searchParams, sourceKey, vodId, currentIndex, currentUrl]);
+ 
+   // 写入观看历史（进入页面即记录，进度后续增量更新）
+   useEffect(() => {
+@@ -328,16 +344,33 @@
+       <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
+         <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4">
+           <div>
+-            <div ref={playerFrameRef} className="aspect-video bg-black rounded-lg overflow-hidden">
+-              {currentUrl ? (
++            <div
++              onErrorCapture={(event) => {
++                const video = playerVideo();
++                if (!native || !video || event.target !== video || !video.error) return;
++                // 阻止 ArtPlayer 在一秒后重置已经切换或投到电视上的源。
++                event.stopPropagation();
++                if (video.webkitCurrentPlaybackTargetIsWireless) {
++                  toast('电视未能播放此资源，请换一条线路', 'warning');
++                  return;
++                }
++                rememberTime();
++                setFailedUrl(currentUrl);
++                toast('此资源原生播放失败，已切回普通播放', 'warning');
++              }}
++              ref={playerFrameRef} className="aspect-video bg-black rounded-lg overflow-hidden">
++              {currentUrl && capable !== null ? (
+                 <PlayerShell
++                  key={native ? 'native' : 'standard'}
++                  nativeAirPlay={native}
++                  showAirPlayIcon={!capable}
+                   url={currentUrl}
+                   title={videoTitle}
+                   adFilter={store.adFilter}
+                   autoplayNext={store.autoplayNext}
+                   skipMark={skipMark}
+                   autoSkipSegments={store.autoSkipSegments}
+-                  volumeBoost={store.volumeBoost}
++                  volumeBoost={!native && store.volumeBoost}
+                   miniProgressBar={store.miniProgressBar}
+                   pendingStart={pendingStart}
+                   onPendingStart={setPendingStart}
+@@ -374,6 +407,29 @@
+                 </div>
+               )}
+             </div>
++
++            {capable && currentUrl && (
++              <div className="flex items-center gap-2 mt-3">
++                {native && (
++                  <button type="button" className="btn-primary btn-sm" onClick={() => {
++                    const message = pickReceiver(playerVideo());
++                    if (message) toast(message, 'warning');
++                  }}>
++                    视频投屏
++                  </button>
++                )}
++                <button type="button" className="btn-ghost btn-sm" onClick={() => {
++                  rememberTime();
++                  setPreferNormal(native);
++                  setFailedUrl('');
++                }}>
++                  {native ? '切回普通播放' : '切换至投屏模式'}
++                </button>
++                <span className="text-xs text-muted" role="status">
++                  {native ? 'Safari 原生播放' : failedUrl === currentUrl ? '此资源暂不支持原生播放' : '普通播放'}
++                </span>
++              </div>
++            )}
+ 
+             {/* 操作栏 */}
+             <div className="flex flex-wrap items-center gap-2 mt-3">
+--- a/src/components/site-footer.tsx
++++ b/src/components/site-footer.tsx
+@@ -102,7 +102,7 @@
+           {version && <UpdateTip update={upstreamUpdate} />}
+         </a>
+         {' · '}
+-        AGPL-3.0 License
++        AGPL-3.0 License · <a href="/airplay-source.tar.gz" download className="hover:text-accent">投屏版源码</a>
+       </p>
+     </footer>
+   );
+--- /dev/null
++++ b/src/lib/airplay.ts
+@@ -0,0 +1,32 @@
++// LibreTV AirPlay edition · 2026-12-20 · AGPL-3.0-or-later
++export type AppleVideo = HTMLVideoElement & {
++  webkitShowPlaybackTargetPicker?: () => void;
++  webkitCurrentPlaybackTargetIsWireless?: boolean;
++};
++
++export function supportsAirPlay(video: AppleVideo) {
++  return typeof video.webkitShowPlaybackTargetPicker === 'function' &&
++    !!(video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('application/x-mpegURL'));
++}
++
++// A URL that Safari can hand off to the receiver, without a browser-only MediaSource.
++export function prepareAirPlay(video: AppleVideo, url: string) {
++  video.removeAttribute('crossorigin');
++  video.removeAttribute('disableremoteplayback');
++  video.disableRemotePlayback = false;
++  video.setAttribute('x-webkit-airplay', 'allow');
++  video.playsInline = true;
++  video.src = url;
++}
++
++// Must remain synchronous in the user gesture. Do not gate on availability events.
++export function pickReceiver(video: AppleVideo | null | undefined): string {
++  if (!video?.webkitShowPlaybackTargetPicker) return '请在 iPhone 的 Safari 中打开';
++  if (!video.currentSrc && !video.src) return '请先播放视频，再选择电视';
++  try {
++    video.webkitShowPlaybackTargetPicker();
++    return '';
++  } catch {
++    return '请先播放视频，再点视频投屏。如仍无法连接，请切换资源';
++  }
++}
+--- /dev/null
++++ b/src/lib/airplay.test.ts
+@@ -0,0 +1,41 @@
++import { describe, it, expect, vi } from 'vitest';
++import { pickReceiver, prepareAirPlay, supportsAirPlay, type AppleVideo } from './airplay';
++function fake() {
++  return { canPlayType: () => 'maybe', webkitShowPlaybackTargetPicker: vi.fn(),
++    removeAttribute: vi.fn(), setAttribute: vi.fn(), disableRemotePlayback: true,
++    src: '', currentSrc: '' } as unknown as AppleVideo;
++}
++describe('AirPlay 原生点播', () => {
++  it('仅支持 HLS 和设备选择器时启用', () => {
++    const v = fake();
++    expect(supportsAirPlay(v)).toBe(true);
++    v.canPlayType = () => '';
++    expect(supportsAirPlay(v)).toBe(false);
++    expect(supportsAirPlay({...fake(), webkitShowPlaybackTargetPicker: undefined} as AppleVideo)).toBe(false);
++  });
++  it('允许远程播放，换集保留完整地址，准备时不打开选择器', () => {
++    const v = fake();
++    prepareAirPlay(v, 'https://example.com/a.m3u8');
++    const second = 'https://example.com/b.m3u8?q=a%2Fb&lang=zh';
++    prepareAirPlay(v, second);
++    expect(v.src).toBe(second);
++    expect(v.disableRemotePlayback).toBe(false);
++    expect(v.removeAttribute).toHaveBeenCalledWith('crossorigin');
++    expect(v.setAttribute).toHaveBeenCalledWith('x-webkit-airplay', 'allow');
++    expect(v.webkitShowPlaybackTargetPicker).not.toHaveBeenCalled();
++  });
++  it('点按时同步唤起系统，不等可用性事件', () => {
++    const v = fake();
++    prepareAirPlay(v, 'https://example.com/1.m3u8');
++    expect(pickReceiver(v)).toBe('');
++    expect(v.webkitShowPlaybackTargetPicker).toHaveBeenCalledOnce();
++  });
++  it('页面还没准备好、没有接口或系统拒绝时有提示', () => {
++    const v = fake();
++    expect(pickReceiver(null)).toMatch(/Safari/);
++    expect(pickReceiver(v)).toContain('先播放');
++    v.src = 'https://example.com/v.mp4';
++    v.webkitShowPlaybackTargetPicker = () => { throw new Error('unavailable'); };
++    expect(pickReceiver(v)).toContain('切换资源');
++  });
++});
