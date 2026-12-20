@@ -4,7 +4,7 @@
  {
    "name": "libretv",
 -  "version": "2.24.3",
-+  "version": "2.24.3-airplay.1",
++  "version": "2.24.3-airplay.1.sources.1",
    "private": true,
    "description": "免费在线视频搜索与观看平台（Next.js 重构版）",
    "license": "AGPL-3.0-or-later",
@@ -315,5 +315,270 @@
 +    v.src = 'https://example.com/v.mp4';
 +    v.webkitShowPlaybackTargetPicker = () => { throw new Error('unavailable'); };
 +    expect(pickReceiver(v)).toContain('切换资源');
++  });
++});
+--- a/src/app/api/status/route.ts
++++ b/src/app/api/status/route.ts
+@@ -17,15 +17,15 @@
+     verified,
+     // 构建时由 next.config.ts 从 package.json 注入
+     version: process.env.APP_VERSION || 'dev',
+-    // 部署者通过 DEFAULT_SOURCES 预置的采集站
+-    defaultSources: getEnvSources(),
++    // 部署者预置的点播源仅在会话有效时下发
++    defaultSources: verified ? getEnvSources() : [],
+     // 部署者通过 DEFAULT_LIVE_SOURCES 预置的直播源（M3U 订阅）
+-    defaultLiveSources: getEnvLiveSources(),
++    defaultLiveSources: verified ? getEnvLiveSources() : [],
+     // 部署者通过 DEFAULT_SUBSCRIPTIONS 预置的 SourceList 订阅链接
+-    defaultSubscriptions: getEnvSubscriptions(),
++    defaultSubscriptions: verified ? getEnvSubscriptions() : [],
+     // 部署者通过 DEFAULT_RECOMMEND_SOURCE 指定的首页推荐数据源默认值（未配置时为 null）
+     defaultRecommendSource: getEnvRecommendSource() ?? null,
+     // 部署者通过 DEFAULT_IMAGE_MODE 指定的封面图加载方式默认值（未配置时为 null）
+     defaultImageMode: getEnvImageMode() ?? null,
+-  });
++  }, { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } });
+ }
+--- a/src/lib/env-sources.ts
++++ b/src/lib/env-sources.ts
+@@ -1,12 +1,13 @@
++import { createHash } from 'node:crypto';
+ import type { SourceConfig } from './types';
+ 
+ /**
+- * 部署者通过 DEFAULT_SOURCES 环境变量预置的采集站。
++ * SHARED_VOD_SOURCES 仅在支持登录保护的版本生效。兼容已有 DEFAULT_SOURCES。
+  * 格式为 JSON 数组：[{"name":"源名","url":"https://.../api.php/provide/vod","detail":"https://...","isAdult":false}]
+  * 解析失败时告警并整体忽略，不影响站点运行。
+  */
+ export function getEnvSources(): SourceConfig[] {
+-  const raw = process.env.DEFAULT_SOURCES;
++  const raw = process.env.SHARED_VOD_SOURCES || process.env.DEFAULT_SOURCES;
+   if (!raw || !raw.trim()) return [];
+   try {
+     const parsed: unknown = JSON.parse(raw);
+@@ -22,17 +23,19 @@
+       if (typeof url !== 'string' || !/^https?:\/\//.test(url.trim())) {
+         throw new Error(`第 ${i + 1} 项的 url 必须以 http:// 或 https:// 开头`);
+       }
++      // 列表调整顺序时，保持播放记录、选中状态与原地址对应。
++      const address = url.trim().replace(/\/+$/, '');
+       return {
+-        key: `env_${i}`,
++        key: 'env_' + createHash('sha256').update(address).digest('hex').slice(0, 24),
+         name: name.trim(),
+-        url: url.trim().replace(/\/+$/, ''),
++        url: address,
+         detail: typeof detail === 'string' && detail.trim() ? detail.trim() : undefined,
+         isAdult: isAdult === true,
+       };
+     });
+     return list;
+-  } catch (err) {
+-    console.warn('[LibreTV] DEFAULT_SOURCES 解析失败，已忽略：', err instanceof Error ? err.message : err);
++  } catch {
++    console.warn('[LibreTV] 点播源配置解析失败，已忽略');
+     return [];
+   }
+ }
+--- a/src/components/auth.tsx
++++ b/src/components/auth.tsx
+@@ -4,7 +4,7 @@
+ import { useQueryClient } from '@tanstack/react-query';
+ import { api, onUnauthorized, STATUS_QUERY_KEY } from '@/lib/client-api';
+ import { applyEnvPresets } from '@/lib/subscription-sync';
+-import type { AuthStatusResponse } from '@/lib/types';
++import { useAppStore } from '@/lib/store';
+ import { useToast } from './toast';
+ 
+ /**
+@@ -56,6 +56,7 @@
+       .then((s) => {
+         if (cancelled) return;
+         setVerified(s.verified);
++        if (s.passwordRequired && !s.verified) setModalOpen(true);
+         setSetupRequired(!s.passwordRequired);
+         setVersion(s.version);
+         setChecked(true);
+@@ -74,9 +75,11 @@
+         const setup = (event as CustomEvent).detail === 'setup';
+         setSetupRequired(setup);
+         setVerified(false);
++        useAppStore.getState().setEnvSources([]);
++        queryClient.removeQueries({ queryKey: STATUS_QUERY_KEY });
+         setModalOpen(true);
+       }),
+-    []
++    [queryClient]
+   );
+ 
+   const openLogin = useCallback(() => setModalOpen(true), []);
+@@ -86,9 +89,11 @@
+       await api.logout();
+     } finally {
+       setVerified(false);
++      useAppStore.getState().setEnvSources([]);
++      queryClient.removeQueries({ queryKey: STATUS_QUERY_KEY });
+       toast('已退出登录', 'info');
+     }
+-  }, [toast]);
++  }, [toast, queryClient]);
+ 
+   const handleLoginSuccess = useCallback(async () => {
+     setVerified(true);
+@@ -97,20 +102,14 @@
+     // 登录前以 401 失败的查询（如豆瓣推荐）需要重新拉取
+     queryClient.invalidateQueries();
+     toast('验证成功', 'success');
+-    // 预置订阅（DEFAULT_SUBSCRIPTIONS）的首屏同步发生在登录之前，会 401 静默失败，
+-    // 这里用缓存中的 /api/status 补跑一次（缓存缺失时回落为一次请求）
++    // 登录前的状态不含共享片源，取一次带新会话的最新结果。
+     try {
+-      const cached = queryClient.getQueryData<AuthStatusResponse>(STATUS_QUERY_KEY);
+-      const status =
+-        cached ??
+-        (await queryClient.fetchQuery<AuthStatusResponse>({
+-          queryKey: STATUS_QUERY_KEY,
+-          queryFn: () => api.status(),
+-          staleTime: 0,
+-        }));
+-      if (status) await applyEnvPresets(status, { verified: true });
++      const status = await api.status();
++      if (!status.verified) throw new Error('session');
++      queryClient.setQueryData(STATUS_QUERY_KEY, status);
++      await applyEnvPresets(status);
+     } catch {
+-      // 补拉预置数据失败不影响登录后的正常使用
++      toast('未能加载站点片源，请刷新页面重试', 'warning');
+     }
+   }, [toast, queryClient]);
+ 
+--- a/src/lib/store.ts
++++ b/src/lib/store.ts
+@@ -212,6 +212,7 @@
+ interface AppState extends AppSettings {
+   /** 部署者通过 DEFAULT_SOURCES 环境变量预置的源（服务端下发，不持久化） */
+   envSources: SourceConfig[];
++  sharedVodCount: number;
+   /** 已向用户展示过并自动勾选过的预置源 key（持久化：用户取消勾选后不再反复勾上） */
+   envKeysSeen: string[];
+   subscriptions: SourceSubscription[];
+@@ -336,6 +337,7 @@
+     (set, get) => ({
+       customAPIs: [],
+       envSources: [],
++      sharedVodCount: 0,
+       envKeysSeen: [],
+       subscriptions: [],
+       liveEnvSources: [],
+@@ -428,16 +430,26 @@
+       setEnvSources: (list) => {
+         // 预置源首次出现时自动勾选（开箱即搜）；用户此后取消勾选不会被反复勾回
+         const seen = new Set(get().envKeysSeen);
+-        const freshKeys = list.map((s) => s.key).filter((k) => !seen.has(k));
++        // 保留同地址的本机 key，避免旧设备重复搜索或丢失续播关联。
++        const normalize = (url: string) => url.trim().replace(/\/+$/, '');
++        const urls = new Set(get().customAPIs.map((s) => normalize(s.url)));
++        const shared = list.filter((source) => {
++          const url = normalize(source.url);
++          if (urls.has(url)) return false;
++          urls.add(url);
++          return true;
++        });
++        const freshKeys = shared.map((s) => s.key).filter((k) => !seen.has(k));
+         // 成人内容过滤开启时，成人预置源不自动勾选
+         const toSelect = freshKeys.filter((k) => {
+           const src = list.find((s) => s.key === k);
+           return !src?.isAdult || !get().yellowFilter;
+         });
+         set({
+-          envSources: list,
++          envSources: shared,
++          sharedVodCount: list.length,
+           envKeysSeen: [...get().envKeysSeen, ...freshKeys],
+-          selectedKeys: [...get().selectedKeys, ...toSelect],
++          selectedKeys: [...new Set([...get().selectedKeys, ...toSelect])],
+         });
+       },
+ 
+--- a/src/app/page.tsx
++++ b/src/app/page.tsx
+@@ -73,8 +73,10 @@
+     return selectedKeys
+       .map((key) => resolveSource({ customAPIs, envSources }, key))
+       .filter((s): s is NonNullable<typeof s> => {
+-        if (!s || !validateSourceUrl(s.url) || seen.has(s.key)) return false;
+-        seen.add(s.key);
++        if (!s || !validateSourceUrl(s.url)) return false;
++        const address = s.url.trim().replace(/\/+$/, '');
++        if (seen.has(address)) return false;
++        seen.add(address);
+         return true;
+       })
+       // 所属订阅被整体停用的源同样跳过（无损：各源勾选状态保留，重新启用即恢复）
+--- a/src/components/source-manager.tsx
++++ b/src/components/source-manager.tsx
+@@ -293,7 +293,7 @@
+     <section>
+       <SectionTitle
+         title="点播源"
+-        hint={empty ? undefined : `共 ${all.length} 个 · 已启用 ${all.filter((s) => store.selectedKeys.includes(s.key)).length}`}
++        hint={empty ? undefined : `共 ${all.length} 个 · 已启用 ${all.filter((s) => store.selectedKeys.includes(s.key)).length}` + (store.sharedVodCount ? ` · 全站共享 ${store.sharedVodCount}` : '')}
+         extra={
+           <button className="btn-primary btn-sm" onClick={() => setEditing('__new__')}>
+             <Icon name="plus" className="w-3.5 h-3.5" />
+@@ -496,7 +496,7 @@
+             {api.isAdult && <span className="text-pink-400 text-xs ml-1">(18+)</span>}
+             {isEnv && (
+               <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-chip text-faint align-middle">
+-                部署者预置
++                全站共享
+               </span>
+             )}
+             {fromSubscription && (
+--- /dev/null
++++ b/src/lib/shared-vod.test.ts
+@@ -0,0 +1,42 @@
++import { afterEach, describe, expect, it, vi } from 'vitest';
++import { getEnvSources } from './env-sources';
++import { useAppStore } from './store';
++import { signSession, SESSION_COOKIE } from './auth';
++import { GET } from '../app/api/status/route';
++
++const a = { name: 'A', url: 'https://a.example/api' };
++const b = { name: 'B', url: 'https://b.example/api' };
++function preset(...entries: typeof a[]) {
++  vi.stubEnv('SHARED_VOD_SOURCES', JSON.stringify(entries));
++  return getEnvSources();
++}
++afterEach(() => vi.unstubAllEnvs());
++describe('site VOD sources', () => {
++  it('needs a session, never serves a cached public list', async () => {
++    vi.stubEnv('PASSWORD', 'unit-test-only');
++    preset(a, b);
++    const read = (cookie = '') => GET(new Request('https://example.test/api/status', { headers: { cookie } }));
++    const anonymous = await read();
++    expect(anonymous.headers.get('cache-control')).toContain('no-store');
++    expect((await anonymous.json()).defaultSources).toEqual([]);
++    const session = SESSION_COOKIE + '=' + signSession().token;
++    expect((await (await read(session)).json()).defaultSources).toHaveLength(2);
++    vi.stubEnv('PASSWORD', '');
++    expect((await (await read(session)).json()).defaultSources).toEqual([]);
++  });
++
++  it('retains keys on reorder and does not duplicate an existing local source or re-enable a preference', () => {
++    const initial = preset(a,b);
++    expect(preset(b,a)[0].key).toBe(initial[1].key);
++    const store = useAppStore.getState;
++    useAppStore.setState({ customAPIs: [{ ...a, key: 'custom_0', url: a.url+'/' }], selectedKeys: ['custom_0'], envKeysSeen: [] });
++    store().setEnvSources(initial);
++    expect(store().sharedVodCount).toBe(2);
++    expect(store().envSources).toEqual([initial[1]]);
++    expect(store().selectedKeys).toEqual(['custom_0',initial[1].key]);
++    store().toggleSourceSelected(initial[1].key);
++    store().setEnvSources([]);
++    store().setEnvSources(initial);
++    expect(store().selectedKeys).toEqual(['custom_0']);
 +  });
 +});
